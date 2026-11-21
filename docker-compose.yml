@@ -14,3 +14,9 @@ services:
     restart: unless-stopped
     environment:
       - PYTHONUNBUFFERED=1
+      # embedding in LDM at /anonymize
+      - SAFE_PUBLIC_PREFIX=/anonymize
+      # space separated; add the CKAN origin if SAFE moves to another host, e.g. "self https://ckan.example.org"
+      - SAFE_FRAME_ANCESTORS=self
+      - SAFE_SESSION_TTL_SECONDS=3600
+

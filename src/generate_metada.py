@@ -2,6 +2,10 @@ import os
 import json
 import pandas as pd
 from sdv.metadata import Metadata
+try:
+    from src.session_paths import results_root
+except ImportError:
+    from session_paths import results_root
 
 
 # ==========================================
@@ -17,9 +21,7 @@ def get_output_folder():
     Metadata JSON files are saved here.
     Structure: .../ProjectRoot/results/meta_data
     """
-    current_script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(current_script_dir)
-    output_folder = os.path.join(project_root, META_DATA_RELATIVE_PATH)
+    output_folder = os.path.join(results_root(), "meta_data")  # per-session, see session_paths.py
 
     # Create the directory if it does not exist
     os.makedirs(output_folder, exist_ok=True)

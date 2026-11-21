@@ -1,3 +1,4 @@
+import datetime
 import os
 import re
 import json
@@ -7,6 +8,10 @@ import pandas as pd
 from sdv.metadata import SingleTableMetadata
 from sdv.single_table import GaussianCopulaSynthesizer
 from sdv.evaluation.single_table import evaluate_quality
+try:
+    from src.session_paths import results_root
+except ImportError:
+    from session_paths import results_root
 
 
 # ==========================================
@@ -17,11 +22,9 @@ def get_project_paths():
     Retrieves the project root and absolute paths for all output directories.
     Structure: .../ProjectRoot/results/GaussianCopula_results/...
     """
-    current_script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(current_script_dir)
-
-    config_dir = os.path.join(project_root, "results", "meta_data")
-    base_results_dir = os.path.join(project_root, "results", "GaussianCopula_results")
+    root = results_root()  # per-session, see session_paths.py
+    config_dir = os.path.join(root, "meta_data")
+    base_results_dir = os.path.join(root, "GaussianCopula_results")
 
     output_dirs = {
         "config_source": config_dir,
@@ -181,6 +184,50 @@ def _preserve_exempt_columns(real_data: pd.DataFrame, synthetic_data: pd.DataFra
 
 
 # ==========================================
+# 3b. Quality evaluation (SDV-version tolerant, never fatal)
+# ==========================================
+def _metadata_for_evaluation(metadata, table_name):
+    """SDV >= 1.16: evaluate_quality() needs the new `Metadata` class. Passing a SingleTableMetadata raises
+    "'SingleTableMetadata' object has no attribute '_get_single_table_name'". Older SDV: keep what we have."""
+    try:
+        from sdv.metadata import Metadata
+        return Metadata.load_from_dict(metadata.to_dict(), single_table_name=table_name)
+    except Exception:
+        return metadata
+
+
+def _evaluate_quality_safely(real_data, synthetic_data, metadata, table_name):
+    """Returns (quality_report | None, overall_score | None, properties dict). A failing evaluation (e.g. tiny
+    tables) must not throw away the already generated synthetic data - the score is informational only."""
+    report = None
+    try:
+        report = evaluate_quality(real_data, synthetic_data, _metadata_for_evaluation(metadata, table_name))
+    except Exception as first_error:
+        try:
+            report = evaluate_quality(real_data, synthetic_data, metadata)
+        except Exception:
+            print(f"   ⚠️ Quality evaluation skipped for '{table_name}': {first_error}")
+            return None, None, {}
+    raw_score = report.get_score()
+    try:
+        score = float(raw_score)
+    except Exception:
+        score = None
+    if score is None or not math.isfinite(score):
+        print(f"   ⚠️ Invalid overall_score for table '{table_name}': {raw_score}")
+        score = None
+    properties = {}
+    try:  # e.g. {"Column Shapes": 0.89, "Column Pair Trends": 0.68}
+        for row in report.get_properties().to_dict("records"):
+            val = float(row["Score"])
+            if math.isfinite(val):
+                properties[str(row["Property"])] = round(val, 4)
+    except Exception:
+        pass
+    return report, score, properties
+
+
+# ==========================================
 # 4. Main Process Function
 # ==========================================
 def generate_synthetic_data_with_config(inputfile_path: str) -> dict:
@@ -288,25 +335,33 @@ def generate_synthetic_data_with_config(inputfile_path: str) -> dict:
 
             # 6. Quality Evaluation
             print("   Evaluating Quality...")
-            quality_report = evaluate_quality(real_data, synthetic_data, metadata)
-            raw_score = quality_report.get_score()
-            try:
-                overall_score = float(raw_score)
-            except Exception:
-                overall_score = None
-            if overall_score is None or not math.isfinite(overall_score):
-                print(f"   ⚠️ Invalid overall_score for table '{table_name}': {raw_score}")
-                overall_score = None
+            quality_report, overall_score, quality_properties = _evaluate_quality_safely(real_data, synthetic_data, metadata, table_name)
 
             # 7. Save Results
             synth_path = os.path.join(paths['synthetic'], f"synthetic_{table_name}.csv")
             synthetic_data.to_csv(synth_path, index=False)
 
             report_path = os.path.join(paths['reports'], f"report_{table_name}.pkl")
-            quality_report.save(report_path)
+            if quality_report is not None:
+                quality_report.save(report_path)
 
             score_path = os.path.join(paths['scores'], f"score_{table_name}.csv")
             pd.DataFrame([overall_score], columns=['overall_score']).to_csv(score_path, index=False)
+
+            # machine-readable run info, used by GET /api/report/<table> (hand-over of metadata to CKAN)
+            try:
+                import sdv as _sdv
+                _sdv_version = getattr(_sdv, "__version__", None)
+            except Exception:
+                _sdv_version = None
+            with open(os.path.join(paths['scores'], f"score_{table_name}.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "overall_score": overall_score,
+                    "properties": quality_properties,
+                    "synthesizer": "GaussianCopulaSynthesizer",
+                    "sdv_version": _sdv_version,
+                    "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }, fh)
 
             final_report["processed_files"].append({
                 "table": table_name,
