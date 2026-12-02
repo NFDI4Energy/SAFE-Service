@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────
 # Data Anonymization Service – Docker Image
-# Repo: https://github.com/gyt197/Data-Anonymization-Service
+# Repo: https://github.com/NFDI4Energy/Data-Anonymization-Service
 # ─────────────────────────────────────────────
 
 FROM python:3.11-slim
@@ -13,13 +13,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ---------- clone repo ----------
 WORKDIR /app
-RUN git clone https://github.com/gyt197/Data-Anonymization-Service.git .
+# build from the local checkout
+COPY . .
 
 # ---------- Python deps ----------
 RUN pip install --no-cache-dir -r requirements-api.txt
-
-RUN pip install --no-cache-dir -r requirements-api.txt
-RUN pip install --no-cache-dir sdv
+RUN pip install --no-cache-dir "sdv<2.0.0"
 RUN pip install --no-cache-dir python-multipart
 RUN python -m spacy download en_core_web_sm
 

@@ -13,9 +13,9 @@ import os
 from typing import Any, List, Optional, Tuple
 
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pathlib import Path
@@ -29,16 +29,211 @@ except ImportError:
     from generate_metada import generate_metadata, save_user_metadata_config
     from Gaussian_Coupla_syntheticdata_generator import generate_synthetic_data_with_config
 
+from http.cookies import SimpleCookie
+
+from starlette.datastructures import Headers, MutableHeaders
+
+try:
+    from src.session_paths import (
+        SessionPath, results_root, bind_session, unbind_session, is_valid_session_id,
+        new_session_id, clear_current_session, start_purge_thread, SESSION_TTL, session_exists, create_session,
+    )
+except ImportError:
+    from session_paths import (
+        SessionPath, results_root, bind_session, unbind_session, is_valid_session_id,
+        new_session_id, clear_current_session, start_purge_thread, SESSION_TTL, session_exists, create_session,
+    )
+
 app = FastAPI(title="AnonymizationUI API")
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+# --- Per-session isolation + embedding hardening ------------------------------------------
+# CORS is off unless SAFE_CORS_ORIGINS is set (comma separated). Same-origin use (UI served by
+# this app, or behind a reverse proxy next to CKAN) needs no CORS at all.
+_cors = [o.strip() for o in os.environ.get("SAFE_CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+_COOKIE = "safe_session"
+_PUBLIC_PREFIX = os.environ.get("SAFE_PUBLIC_PREFIX", "").rstrip("/")  # e.g. /anonymize (Traefik StripPrefix)
+_COOKIE_PATH = _PUBLIC_PREFIX or "/"
+_HEADER = "x-safe-session"  # embed mode: token sent as header, so no (third-party) cookies are needed
+_COOKIE_SAMESITE = os.environ.get("SAFE_COOKIE_SAMESITE", "lax")  # "none" only for cross-site framing (needs HTTPS)
+_COOKIE_SECURE = os.environ.get("SAFE_COOKIE_SECURE", "0") == "1"
+
+
+def _frame_ancestors(value: str) -> str:
+    """'self https://ckan.example.org' -> \"'self' https://ckan.example.org\" (keywords get their CSP quotes)."""
+    out = []
+    for tok in value.split():
+        tok = tok.strip("'\"")
+        out.append("'%s'" % tok if tok in ("self", "none") else tok)
+    return " ".join(out) or "'self'"
+
+
+_FRAME_ANCESTORS = _frame_ancestors(os.environ.get("SAFE_FRAME_ANCESTORS", "self"))
+
+
+class _SessionAndHeaders:
+    """Pure ASGI middleware (no BaseHTTPMiddleware/call_next, whose behaviour differs between Starlette releases).
+
+    - binds every /api/ request to its own results folder (cookie in standalone mode, X-SAFE-Session header
+      in embed mode) - see session_paths.py
+    - adds the frame-ancestors CSP and hardening headers to every response
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        headers = Headers(scope=scope)
+        is_api = path.startswith("/api/")
+        token, new_sid = None, None
+
+        if is_api and path != "/api/session/new":
+            hdr = headers.get(_HEADER)
+            if hdr is not None:  # embed mode: only tokens issued by this server are accepted
+                if not session_exists(hdr):
+                    await JSONResponse({"detail": "session_expired"}, status_code=401)(scope, receive, send)
+                    return
+                sid = hdr
+            else:                # standalone mode: first-party cookie
+                sid = _read_cookie(headers.get("cookie"), _COOKIE)
+                if not is_valid_session_id(sid):
+                    sid = new_sid = new_session_id()
+            token = bind_session(sid)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                out = MutableHeaders(scope=message)
+                out["Content-Security-Policy"] = "frame-ancestors " + _FRAME_ANCESTORS
+                out["X-Content-Type-Options"] = "nosniff"
+                if is_api:
+                    out["Cache-Control"] = "no-store"
+                if new_sid:
+                    out.append("Set-Cookie", _session_cookie(new_sid))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            if token is not None:
+                unbind_session(token)
+
+
+def _read_cookie(header, name):
+    if not header:
+        return None
+    try:
+        jar = SimpleCookie()
+        jar.load(header)
+        return jar[name].value if name in jar else None
+    except Exception:
+        return None
+
+
+def _session_cookie(sid: str) -> str:
+    jar = SimpleCookie()
+    jar[_COOKIE] = sid
+    morsel = jar[_COOKIE]
+    morsel["path"] = _COOKIE_PATH
+    morsel["max-age"] = SESSION_TTL
+    morsel["httponly"] = True
+    morsel["samesite"] = _COOKIE_SAMESITE
+    if _COOKIE_SECURE:
+        morsel["secure"] = True
+    return morsel.OutputString()
+
+
+app.add_middleware(_SessionAndHeaders)
+
+
+def _read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _resolve_columns(names, columns):
+    """The UI trims column names; map them back to the real header names (same rule as the generator)."""
+    by_stripped = {str(c).strip(): c for c in columns}
+    out = []
+    for n in names or []:
+        real = n if n in columns else by_stripped.get(str(n).strip())
+        if real is not None and real not in out:
+            out.append(real)
+    return out
+
+
+@app.get("/api/report/{table}")
+def api_report(table: str):
+    """Privacy-safe summary of an anonymization run, meant to be stored as resource metadata in CKAN.
+
+    Contains column NAMES, counts, scores, method and versions - never cell values (the Presidio scan details
+    with the actual PII values stay in the browser and are not part of this report)."""
+    if not table or _safe_basename(table) != table:
+        raise HTTPException(status_code=400, detail="Invalid table name")
+    synth = os.path.join(_SYNTHETIC_DIR, f"synthetic_{table}.csv")
+    if not os.path.isfile(synth):
+        raise HTTPException(status_code=404, detail="No synthetic data for this table")
+
+    columns = [str(c) for c in pd.read_csv(synth, nrows=0).columns]
+    rows = sum(len(chunk) for chunk in pd.read_csv(synth, usecols=[0], chunksize=100000))
+    cfg = _read_json(os.path.join(SessionPath("meta_data"), f"{table}_config.json"), {})
+    run = _read_json(os.path.join(_SCORES_DIR, f"score_{table}.json"), {})
+    exempt = _resolve_columns(cfg.get("exempt_columns"), columns)
+    forced = [c for c in _resolve_columns(cfg.get("force_pii_columns"), columns) if c not in exempt]
+
+    return {
+        "schema": "safe-anonymization-report/1",
+        "method": "Synthetic data generation (SDV " + str(run.get("synthesizer") or "GaussianCopulaSynthesizer") + ")",
+        "tool": {
+            "name": "SAFE-Service",
+            "safe_version": os.environ.get("SAFE_VERSION") or None,
+            "sdv_version": run.get("sdv_version"),
+        },
+        "created": run.get("created"),
+        "table": table,
+        "rows": rows,
+        "columns": columns,
+        "treatment": {
+            "columns_synthesized": [c for c in columns if c not in exempt],
+            "columns_copied_unchanged": exempt,   # exempt columns are copied back from the original
+            "pii_flagged_columns": forced,        # columns the user confirmed as PII
+        },
+        "quality": {"overall_score": run.get("overall_score"), "properties": run.get("properties") or {}},
+    }
+
+
+@app.on_event("startup")
+def _start_session_purger():
+    start_purge_thread()
+
+
+@app.post("/api/session/clear")
+def api_session_clear():
+    """Delete this session's raw uploads, configs and results (called after hand-over to CKAN)."""
+    return {"cleared": clear_current_session()}
+
+
+@app.post("/api/session/new")
+def api_session_new():
+    """Issue a session token for embed mode (client sends it back as X-SAFE-Session)."""
+    return {"session_id": create_session()}
 
 
 
@@ -63,12 +258,26 @@ def _check_presidio():
 
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_SYNTHETIC_DIR = os.path.join(_PROJECT_ROOT, "results", "GaussianCopula_results", "synthetic_data")
-_SCORES_DIR = os.path.join(_PROJECT_ROOT, "results", "GaussianCopula_results", "overall_scores")
-_UPLOADED_DATA_DIR = os.path.join(_PROJECT_ROOT, "results", "uploaded_data")
+_SYNTHETIC_DIR = SessionPath("GaussianCopula_results", "synthetic_data")
+_SCORES_DIR = SessionPath("GaussianCopula_results", "overall_scores")
+_UPLOADED_DATA_DIR = SessionPath("uploaded_data")
 _UI_DIR = os.path.join(_PROJECT_ROOT, "ui")
 _SRC_DIR = os.path.join(_PROJECT_ROOT, "src")
 _MAX_CELL_LENGTH = 10_000  # truncate cells longer than this for Presidio
+
+
+def _safe_basename(filename: str) -> str:
+    """Strip any directory part from a client-supplied upload filename (path traversal guard)."""
+    return os.path.basename((filename or "").replace("\\", "/")) or "upload"
+
+
+def _confine(path: str) -> str:
+    """Only allow paths inside the current session workspace (the *_path endpoints took arbitrary server paths)."""
+    root = os.path.realpath(str(results_root()))
+    real = os.path.realpath(path)
+    if real != root and not real.startswith(root + os.sep):
+        raise HTTPException(status_code=403, detail="Path outside the session workspace")
+    return real
 
 
 def _json_safe(value: Any):
@@ -110,7 +319,7 @@ class ScanRequest(BaseModel):
 @app.post("/api/metadata/generate")
 def api_metadata_generate(req: MetadataGenerateRequest):
     """Generate SDV metadata for CSVs in the given folder. Returns status report."""
-    path = req.input_path
+    path = _confine(req.input_path)
     if not os.path.exists(path):
         raise HTTPException(status_code=400, detail=f"Input path not found: {path}")
     if os.path.isfile(path):
@@ -127,7 +336,7 @@ def api_metadata_generate_from_uploaded(req: Optional[MetadataGenerateFromUpload
 
 
 @app.post("/api/metadata/generate-from-upload")
-async def api_metadata_generate_from_upload(files: List[UploadFile] = File(...)):
+def api_metadata_generate_from_upload(files: List[UploadFile] = File(...)):
     """
     Upload CSV/Excel files, persist to results/uploaded_data, then generate metadata.
     Excel files are converted to CSV for later synthetic generation.
@@ -140,9 +349,9 @@ async def api_metadata_generate_from_upload(files: List[UploadFile] = File(...))
 
     os.makedirs(_UPLOADED_DATA_DIR, exist_ok=True)
     for f in valid_files:
-        content = await f.read()
+        content = f.file.read()
         ext = os.path.splitext(f.filename)[1].lower()
-        base_name = os.path.splitext(f.filename)[0]
+        base_name = os.path.splitext(_safe_basename(f.filename))[0]
         csv_path = os.path.join(_UPLOADED_DATA_DIR, f"{base_name}.csv")
         if ext == ".csv":
             with open(csv_path, "wb") as out:
@@ -160,7 +369,7 @@ def api_config_save(req: ConfigSaveRequest):
 
 
 @app.post("/api/anonymize")
-async def api_anonymize(
+def api_anonymize(
     files: List[UploadFile] = File(...),
     user_config: Optional[str] = Form(None),
     config_for_table: Optional[str] = Form(None),
@@ -178,9 +387,9 @@ async def api_anonymize(
 
     # 1. Save files to results/uploaded_data
     for f in valid_files:
-        content = await f.read()
+        content = f.file.read()
         ext = os.path.splitext(f.filename)[1].lower()
-        base_name = os.path.splitext(f.filename)[0]
+        base_name = os.path.splitext(_safe_basename(f.filename))[0]
         csv_path = os.path.join(_UPLOADED_DATA_DIR, f"{base_name}.csv")
         if ext == ".csv":
             with open(csv_path, "wb") as out:
@@ -306,7 +515,7 @@ def api_scan(req: ScanRequest):
 @app.post("/api/synthetic/generate")
 def api_synthetic_generate(req: SyntheticGenerateRequest):
     """Run GaussianCopula synthesis. Uses results/uploaded_data if input_path not given."""
-    path = req.input_path or _UPLOADED_DATA_DIR
+    path = _confine(req.input_path) if req.input_path else _UPLOADED_DATA_DIR
     if not os.path.exists(path):
         raise HTTPException(status_code=400, detail=f"Input path not found: {path}")
     return generate_synthetic_data_with_config(path)
@@ -374,8 +583,8 @@ def api_delete_all():
         _UPLOADED_DATA_DIR,
         _SYNTHETIC_DIR,
         _SCORES_DIR,
-        os.path.join(_PROJECT_ROOT, "results", "GaussianCopula_results", "quality_reports"),
-        os.path.join(_PROJECT_ROOT, "results", "meta_data"),
+        SessionPath("GaussianCopula_results", "quality_reports"),
+        SessionPath("meta_data"),
     ]
  
     removed = 0
@@ -408,7 +617,7 @@ def api_delete_all():
 @app.get("/")
 def _root():
     """Redirect to UI for single-origin dev experience."""
-    return RedirectResponse(url="/ui/index.html")
+    return RedirectResponse(url=_PUBLIC_PREFIX + "/ui/index.html")
 
 
 if os.path.isdir(_UI_DIR):
