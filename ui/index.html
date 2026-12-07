@@ -45,7 +45,9 @@
     .app {
       display: flex;
       flex-direction: column;
-      min-height: 100vh;
+      height: 100vh;      /* fill the window exactly: header + steps + footer stay put */
+      height: 100dvh;     /* mobile: account for the browser's address bar */
+      overflow: hidden;   /* only .main scrolls */
     }
     .header {
       background: var(--surface);
@@ -99,6 +101,7 @@
       justify-content: center;
       gap: 0.5rem;
       flex-wrap: wrap;
+      flex-shrink: 0;
     }
     .step {
       display: flex;
@@ -147,6 +150,7 @@
 
     .main {
       flex: 1;
+      min-height: 0;      /* lets this area shrink and scroll instead of pushing the footer down */
       padding: 1.5rem;
       overflow-y: auto;
     }
@@ -427,7 +431,7 @@
       padding: 1rem 1.5rem;
       background: var(--surface);
       border-top: 1px solid var(--border);
-      margin-top: auto;
+      flex-shrink: 0;     /* always visible at the bottom */
     }
     .footer-actions .btn { min-width: 120px; }
 
@@ -902,6 +906,10 @@
       panels.forEach((el, i) => {
         el.classList.toggle('active', i + 1 === currentStep);
       });
+
+      /** Start each step at the top of the scrolling area */
+      const mainEl = document.querySelector('.main');
+      if (mainEl) mainEl.scrollTop = 0;
 
       /** When entering Step 4, sync source table dropdown with Step 1 fileStore */
       if (currentStep === 4 && window.Step4 && typeof window.Step4.refreshSourceDropdown === 'function') {
