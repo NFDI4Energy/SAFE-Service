@@ -13,7 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ---------- clone repo ----------
 WORKDIR /app
-RUN git clone https://github.com/gyt197/Data-Anonymization-Service.git .
+COPY ..
+#RUN git clone https://github.com/gyt197/Data-Anonymization-Service.git .
 
 # ---------- Python deps ----------
 RUN pip install --no-cache-dir -r requirements-api.txt

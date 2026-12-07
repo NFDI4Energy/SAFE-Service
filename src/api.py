@@ -23,9 +23,11 @@ from pathlib import Path
 
 
 try:
+    from src.auth import setup_auth
     from src.generate_metada import generate_metadata, save_user_metadata_config
     from src.Gaussian_Coupla_syntheticdata_generator import generate_synthetic_data_with_config
 except ImportError:
+    from auth import setup_auth
     from generate_metada import generate_metadata, save_user_metadata_config
     from Gaussian_Coupla_syntheticdata_generator import generate_synthetic_data_with_config
 
@@ -40,7 +42,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
+# NFDI AAI (RegApp) OpenID Connect login. Configure via .env / environment (see .env.example).
+setup_auth(app)
 
 
 @app.on_event("startup")

@@ -9,6 +9,25 @@ from sdv.single_table import GaussianCopulaSynthesizer
 from sdv.evaluation.single_table import evaluate_quality
 
 
+def _metadata_for_evaluation(metadata, table_name):
+    """
+    Newer SDV versions (>= 1.15) expect the new `Metadata` class in evaluate_quality();
+    passing a SingleTableMetadata fails with
+    "'SingleTableMetadata' object has no attribute '_get_single_table_name'".
+    Convert when the new class is available; older SDV versions keep the original object.
+    """
+    try:
+        from sdv.metadata import Metadata
+    except ImportError:
+        return metadata
+    if isinstance(metadata, Metadata):
+        return metadata
+    try:
+        return Metadata.load_from_dict(metadata.to_dict(), single_table_name=table_name)
+    except Exception:
+        return metadata
+
+
 # ==========================================
 # 1. Path Management (Path Helpers)
 # ==========================================
@@ -288,7 +307,7 @@ def generate_synthetic_data_with_config(inputfile_path: str) -> dict:
 
             # 6. Quality Evaluation
             print("   Evaluating Quality...")
-            quality_report = evaluate_quality(real_data, synthetic_data, metadata)
+            quality_report = evaluate_quality(real_data, synthetic_data, _metadata_for_evaluation(metadata, table_name))
             raw_score = quality_report.get_score()
             try:
                 overall_score = float(raw_score)

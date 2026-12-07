@@ -6,6 +6,12 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 
+authlib>=1.3.0
+httpx>=0.24.0
+itsdangerous>=2.1.0
+python-multipart>=0.0.6
+
+
 # Web server / API
 fastapi>=0.100.0
 uvicorn[standard]>=0.22.0

@@ -1,0 +1,28 @@
+{
+    "exempt_columns": [
+        "date",
+        "housing_units_count",
+        "industry_and_commerce_count",
+        "heat_pumps_kW",
+        "electric_heaters_kW",
+        "hot_water_tanks_kW",
+        "EV_chargers_kW",
+        "public_lighting_kW",
+        "other_consumers_kW",
+        "chp_kW"
+    ],
+    "force_pii_columns": [
+        "feeder",
+        "storage_heaters_kW",
+        "flow-type_heaters_kW",
+        "batteries_kW",
+        "PV_systems_kW",
+        "g0_general_kWh",
+        "g1_workdays_kWh",
+        "g2_evening_kWh",
+        "g3_continuous_kWh",
+        "g4_shop_hairdresser_kWh",
+        "g5_bakery_kWh",
+        "g6_weekend_kWh"
+    ]
+}

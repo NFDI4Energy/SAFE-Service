@@ -73,6 +73,16 @@
       letter-spacing: -0.02em;
       color: var(--text);
     }
+    .auth-box {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-size: 0.9rem;
+      color: var(--text-muted);
+    }
+    .auth-box[hidden] { display: none; }
+    .auth-logout { padding: 0.4rem 0.9rem; font-size: 0.85rem; text-decoration: none; }
     .logo-sub {
       font-size: 0.8rem;
       color: var(--text-muted);
@@ -559,6 +569,10 @@
       </div>
       <span class="logo-text">AnonymizationUI</span>
       <span class="logo-sub">Data Anonymization Workbench</span>
+      <div class="auth-box" id="authBox" hidden>
+        <span class="auth-user" id="authUser"></span>
+        <a class="btn btn-secondary auth-logout" id="authLogout" href="/auth/logout">Log out</a>
+      </div>
     </header>
 
     <nav class="stepper">
@@ -785,7 +799,7 @@
                 <button type="button" class="btn btn-danger" id="btn-step4-delete-all"
                   title="Permanently delete all uploaded raw data and generated results"
                   style="background: #dc3545; border-color: #dc3545; color: #fff;">
-                  ðŸ—‘ Delete All Data
+                  í·‘ Delete All Data
                 </button>
               </div>
             </div>
@@ -927,6 +941,18 @@
     /** @type { string } API base URL (same-origin by default) */
     var API_BASE_URL = window.API_BASE_URL || window.location.origin;
     window.API_BASE_URL = API_BASE_URL;
+
+    /** NFDI AAI login: show the signed-in user; send to login when the session expired */
+    fetch(API_BASE_URL + '/auth/me', { credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (info) {
+        if (!info || !info.auth_enabled) return;
+        if (!info.authenticated) { window.location.href = '/auth/login?next=/ui/index.html'; return; }
+        var u = info.user || {};
+        document.getElementById('authUser').textContent = u.name || u.preferred_username || u.email || u.sub || '';
+        document.getElementById('authBox').hidden = false;
+      })
+      .catch(function () {});
     window.showToast = showToast;
     if (window.Step1 && typeof window.Step1.initStep1 === 'function') {
       window.Step1.initStep1({ onToast: showToast });
@@ -1043,3 +1069,4 @@
   </script>
 </body>
 </html>
+
